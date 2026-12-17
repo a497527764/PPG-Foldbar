@@ -19,7 +19,18 @@ import Foundation
         expect(allow(.expanded, .drawer) == closed, "opening drawer leaves menu bar alone")
         expect(allow(.collapsed, .inline) == closed, "hide identically across modes")
         expect(allow(.expanded, .inline) == nil, "no constraint on inline expansion")
+        expect(Visibility.allow(running: all, hidden: hidden, state: .expanded, mode: .drawer,
+                                revealing: nil, forceInline: true) == nil, "temporary inline expansion")
         expect(allow(.arranging, .drawer) == nil, "unrestricted while arranging")
+        expect(Visibility.isHelperNoise(bundleID: "com.google.Chrome.helper",
+                                        bundlePath: "/Applications/Google Chrome.app/Contents/Frameworks/Helper.app"),
+               "filter nested helper")
+        expect(Visibility.isHelperNoise(bundleID: "com.tencent.inputmethod.wetype",
+                                        bundlePath: "/Library/Input Methods/WeType.app"),
+               "filter input methods")
+        expect(!Visibility.isHelperNoise(bundleID: "com.depthpicture.PixPin",
+                                         bundlePath: "/Applications/PixPin.app"),
+               "keep regular app")
         let temporarily = allow(.revealed, .drawer, reveal: "a") ?? []
         expect(temporarily.contains("a") && !temporarily.contains("b"), "show only the chosen app")
         expect(Visibility.allow(running: all, hidden: ["missing"], state: .collapsed,
@@ -84,6 +95,27 @@ import Foundation
         let restored = Model(defaults: prefs)
         expect(restored.mode == .inline && restored.chosen == ["b", "a"], "ordered selection")
         expect(restored.state == .collapsed, "startup")
+        restored.moveChosen("a", offset: -1)
+        expect(restored.chosen == ["a", "b"], "reorder chosen up")
+        restored.arrowStyle = .circle
+        restored.showDrawerLabels = false
+        restored.delay = 1
+        restored.theme = .dark
+        let restored2 = Model(defaults: prefs)
+        expect(restored2.arrowStyle == .circle && !restored2.showDrawerLabels && restored2.delay == 1 && restored2.theme == .dark, "persist ui preferences")
+        restored2.scan()
+        let barIDs = Set(restored2.menuBarApps.map(\.id))
+        let otherIDs = Set(restored2.otherApps.map(\.id))
+        expect(barIDs.isDisjoint(with: otherIDs), "menuBarApps and otherApps stay strictly disjoint")
+        if let sampleOther = otherIDs.first {
+            restored2.choose(sampleOther)
+            expect(!restored2.menuBarApps.contains(where: { $0.id == sampleOther }),
+                   "folding an app from otherApps never moves it into menuBarApps")
+            restored2.choose(sampleOther)
+        }
+        let labeled = DrawerLayout(screen: CGRect(x: 0, y: 0, width: 1920, height: 1200),
+                                   barHeight: 37, anchor: 1600, count: 5, showLabels: true, showActions: true)
+        expect(labeled.frame.height == 78 && labeled.actionStripWidth > 0, "labeled drawer layout")
         print("\(count) checks passed")
         if !FBAvailable() {
             print("此系统未提供可识别的菜单栏接口，已取消安装。")

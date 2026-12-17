@@ -2,7 +2,7 @@ import AppKit
 
 let target = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath().standardizedFileURL.path
 let operation = CommandLine.arguments[1]
-let copies = NSRunningApplication.runningApplications(withBundleIdentifier: "local.ryan.FoldBar")
+let copies = NSRunningApplication.runningApplications(withBundleIdentifier: "local.pp.FoldBar")
 let ours = copies.filter { $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target }
 if operation == "running" { exit(ours.isEmpty ? 1 : 0) }
 if copies.count != ours.count {

@@ -3,20 +3,20 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-  <key>CFBundleExecutable</key><string>FoldBar</string>
-  <key>CFBundleIdentifier</key><string>local.ryan.FoldBar</string>
-  <key>CFBundleName</key><string>FoldBar</string>
-  <key>CFBundleDisplayName</key><string>FoldBar</string>
+  <key>CFBundleExecutable</key><string>PPFoldBar</string>
+  <key>CFBundleIdentifier</key><string>local.pp.FoldBar</string>
+  <key>CFBundleName</key><string>PP FoldBar</string>
+  <key>CFBundleDisplayName</key><string>PP FoldBar</string>
   <key>CFBundleIconFile</key><string>FoldBar.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>1.4</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>CFBundleAllowMixedLocalizations</key><true/>
   <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>NSHumanReadableCopyright</key><string>FoldBar · 2026</string>
+  <key>NSHumanReadableCopyright</key><string>PP FoldBar · 2026</string>
 </dict>
 </plist>

@@ -6,6 +6,8 @@ struct BarApp: Identifiable {
     let name: String
     let icon: NSImage
     let pid: Int32
+    let source: BarSource
+    let outsideApplications: Bool
 }
 
 private struct Callout: Shape {
@@ -33,31 +35,80 @@ private struct Callout: Shape {
 private struct DrawerView: View {
     let apps: [BarApp]
     let layout: DrawerLayout
+    let showLabels: Bool
     let choose: (BarApp) -> Void
+    let expandInline: () -> Void
+    let openSettings: () -> Void
     @State private var hovered: String?
+
     private var row: some View {
         HStack(spacing: 0) {
             ForEach(apps) { app in
                 Button { choose(app) } label: {
-                    Image(nsImage: app.icon).resizable().scaledToFit()
-                        .frame(width: 29, height: 29)
-                        .frame(width: 38, height: 38)
-                        .background(Color.primary.opacity(hovered == app.id ? 0.11 : 0),
-                                    in: RoundedRectangle(cornerRadius: 10))
-                        .frame(width: 42, height: 42).contentShape(Rectangle())
+                    VStack(spacing: 3) {
+                        Image(nsImage: app.icon).resizable().scaledToFit()
+                            .frame(width: showLabels ? 28 : 29, height: showLabels ? 28 : 29)
+                        if showLabels {
+                            Text(app.name)
+                                .font(.system(size: 10, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .foregroundStyle(.primary.opacity(0.86))
+                                .frame(maxWidth: 52)
+                        }
+                    }
+                    .frame(width: layout.itemWidth - 4, height: showLabels ? 54 : 38)
+                    .background(Color.primary.opacity(hovered == app.id ? 0.12 : 0),
+                                in: RoundedRectangle(cornerRadius: 10))
+                    .frame(width: layout.itemWidth, height: showLabels ? 58 : 42)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { inside in hovered = inside ? app.id : nil }
-                .help(app.name).accessibilityLabel(app.name)
+                .help(app.name + "（点击临时显示到菜单栏）")
+                .accessibilityLabel(app.name)
             }
         }
     }
 
+    private var actionStrip: some View {
+        HStack(spacing: 2) {
+            Divider().frame(height: showLabels ? 34 : 24).opacity(0.45).padding(.horizontal, 4)
+            Button { expandInline() } label: {
+                Image(systemName: "menubar.arrow.up.rectangle")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 26, height: 28)
+                    .background(Color.primary.opacity(hovered == "__inline" ? 0.12 : 0),
+                                in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in hovered = inside ? "__inline" : nil }
+            .help("临时全部原位展开到系统菜单栏")
+
+            Button { openSettings() } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 26, height: 28)
+                    .background(Color.primary.opacity(hovered == "__settings" ? 0.12 : 0),
+                                in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in hovered = inside ? "__settings" : nil }
+            .help("打开 PP FoldBar 设置")
+        }
+        .foregroundStyle(.secondary)
+    }
+
     var body: some View {
-        Group {
-            if CGFloat(apps.count) * 42 + 18 > layout.frame.width {
-                ScrollView(.horizontal) { row }.frame(height: 46)
-            } else { row }
+        HStack(spacing: 0) {
+            let maxIconsWidth = layout.frame.width - 18 - layout.actionStripWidth
+            if CGFloat(apps.count) * layout.itemWidth > maxIconsWidth {
+                ScrollView(.horizontal, showsIndicators: false) { row }
+                    .frame(width: max(42, maxIconsWidth), height: showLabels ? 62 : 46)
+            } else {
+                row
+            }
+            actionStrip
         }
         .padding(.horizontal, 9).padding(.top, 8)
         .frame(width: layout.frame.width, height: layout.frame.height)
@@ -78,9 +129,13 @@ final class Drawer {
     private var clickAnchor: NSPoint?
     var dismiss: (() -> Void)?
     var choose: ((BarApp) -> Void)?
+    var expandInline: (() -> Void)?
+    var openSettings: (() -> Void)?
+
     func holds(_ point: NSPoint) -> Bool {
         panel?.frame.insetBy(dx: -5, dy: -8).contains(point) ?? false
     }
+
     func hide() {
         if let global { NSEvent.removeMonitor(global) }
         if let local { NSEvent.removeMonitor(local) }
@@ -90,14 +145,23 @@ final class Drawer {
         panel = nil
     }
 
-    func show(_ apps: [BarApp], screen: NSScreen, x: CGFloat) {
+    func show(_ apps: [BarApp], screen: NSScreen, x: CGFloat, showLabels: Bool = true, theme: ThemeMode = .dark) {
         hide()
         let height = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
-        let layout = DrawerLayout(screen: screen.frame, barHeight: height, anchor: x, count: apps.count)
+        let layout = DrawerLayout(screen: screen.frame, barHeight: height, anchor: x,
+                                  count: apps.count, showLabels: showLabels, showActions: true)
         clickAnchor = NSPoint(x: x, y: screen.frame.maxY - height / 2)
-        let view = DrawerView(apps: apps, layout: layout) { [weak self] app in self?.choose?(app) }
+        let view = DrawerView(
+            apps: apps,
+            layout: layout,
+            showLabels: showLabels,
+            choose: { [weak self] app in self?.choose?(app) },
+            expandInline: { [weak self] in self?.expandInline?() },
+            openSettings: { [weak self] in self?.openSettings?() }
+        )
         let window = NSPanel(contentRect: layout.frame, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: theme == .dark ? .darkAqua : .aqua)
         window.isReleasedWhenClosed = false
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -128,7 +192,7 @@ final class Drawer {
 
     private func outside() {
         let point = NSEvent.mouseLocation
-        if let anchor = clickAnchor, abs(point.x - anchor.x) < 19, abs(point.y - anchor.y) < 19 { return }
+        if let anchor = clickAnchor, abs(point.x - anchor.x) < 22, abs(point.y - anchor.y) < 19 { return }
         if panel?.frame.contains(point) == false { dismiss?() }
     }
 }

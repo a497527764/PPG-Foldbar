@@ -4,7 +4,7 @@ import ServiceManagement
 
 @MainActor
 final class Model: ObservableObject {
-    static let delays = [0, 3, 5, 10, 15, 30, 60]
+    static let delays = [0, 1, 3, 5, 10, 15, 30, 60]
     private let prefs: UserDefaults
     private var bar: MenuBar?
     private var key: HotKey?
@@ -14,11 +14,15 @@ final class Model: ObservableObject {
     private var observation: NSKeyValueObservation?
     private var refresh: Task<Void, Never>?
     private var press: Task<Void, Never>?
+    private var locateTask: Task<Void, Never>?
     private let drawer = Drawer()
     private var settings: (() -> Void)?
     private var running: Set<String> = []
+    private var confirmedMenuBarIDs: Set<String> = []
+    private var lastReleasedAt: TimeInterval = 0
     private var lastAllowed: [String]?
     private var revealing: String?
+    private var forceInline = false
     private var stoppedForError = false
 
     @Published private(set) var apps: [BarApp] = []
@@ -26,12 +30,37 @@ final class Model: ObservableObject {
     @Published private(set) var state: Presentation = .arranging
     @Published private(set) var trusted = false
     @Published private(set) var problem: String?
+    @Published private(set) var locateNotice: String?
+    @Published private(set) var arrowClipped = false
     @Published private(set) var keyError = false
     @Published private(set) var login = false
     @Published private(set) var loginApproval = false
     @Published private(set) var loginError: String?
+
+    @Published var theme: ThemeMode {
+        didSet {
+            prefs.set(theme.rawValue, forKey: "theme")
+            onThemeChanged?(theme)
+        }
+    }
+    var onThemeChanged: ((ThemeMode) -> Void)?
+
     @Published var mode: LayoutMode {
-        didSet { prefs.set(mode.rawValue, forKey: "mode"); if state.isOpen && state != .arranging { select(.collapsed) } }
+        didSet {
+            prefs.set(mode.rawValue, forKey: "mode")
+            forceInline = false
+            if state.isOpen && state != .arranging { select(.collapsed) }
+            else { updateBarVisual() }
+        }
+    }
+    @Published var arrowStyle: ArrowStyle {
+        didSet {
+            prefs.set(arrowStyle.rawValue, forKey: "arrowStyle")
+            updateBarVisual()
+        }
+    }
+    @Published var showDrawerLabels: Bool {
+        didSet { prefs.set(showDrawerLabels, forKey: "showDrawerLabels") }
     }
     @Published var direct: Bool {
         didSet {
@@ -55,13 +84,23 @@ final class Model: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         prefs = defaults
-        defaults.register(defaults: ["delay": 10, "collapseAtStart": true])
+        defaults.register(defaults: [
+            "delay": 10,
+            "collapseAtStart": true,
+            "showDrawerLabels": true,
+            "arrowStyle": ArrowStyle.badge.rawValue
+        ])
         let savedDelay = defaults.integer(forKey: "delay")
         delay = Self.delays.contains(savedDelay) ? savedDelay : 10
         hover = defaults.bool(forKey: "hover")
+        let defaultTheme: ThemeMode = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+        theme = ThemeMode(rawValue: defaults.string(forKey: "theme") ?? "") ?? defaultTheme
         mode = LayoutMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .drawer
+        arrowStyle = ArrowStyle(rawValue: defaults.string(forKey: "arrowStyle") ?? "") ?? .badge
+        showDrawerLabels = defaults.bool(forKey: "showDrawerLabels")
         direct = defaults.bool(forKey: "direct")
         chosen = (defaults.stringArray(forKey: "chosen") ?? []).filter { Visibility.selectable($0) }
+        confirmedMenuBarIDs = Set(defaults.stringArray(forKey: "confirmedMenuBarIDs") ?? [])
         shortcut = Shortcut(rawValue: defaults.integer(forKey: "shortcut")) ?? .controlOptionB
         collapseAtStart = defaults.bool(forKey: "collapseAtStart")
         if defaults.bool(forKey: "completedSetupV2") {
@@ -73,6 +112,20 @@ final class Model: ObservableObject {
         chosen.compactMap { id in apps.first { $0.id == id } }
     }
 
+    /// Pool 1: Apps that genuinely have a menu bar icon. Completely independent of `chosen` (folded state).
+    var menuBarApps: [BarApp] {
+        apps.filter { $0.source.isMenuBarApp }
+    }
+
+    /// Pool 2: Other running apps without a detected menu bar icon. Strictly disjoint from `menuBarApps`.
+    var otherApps: [BarApp] {
+        apps.filter { !$0.source.isMenuBarApp }
+    }
+
+    var isInstalledInSystemApplications: Bool {
+        Bundle.main.bundlePath.hasPrefix("/Applications/")
+    }
+
     func start(settings: @escaping () -> Void) {
         self.settings = settings
         let bar = MenuBar()
@@ -82,9 +135,25 @@ final class Model: ObservableObject {
             if self?.state == .expanded && self?.mode == .drawer { self?.select(.collapsed) }
             settings()
         }
+        bar.switchMode = { [weak self] nextMode in
+            self?.mode = nextMode
+        }
+        bar.locate = { [weak self] in self?.locateArrow() }
+        bar.quit = { NSApp.terminate(nil) }
+        bar.stateProvider = { [weak self] in
+            guard let self else { return (.collapsed, .drawer, 0) }
+            return (self.state, self.mode, self.active.count)
+        }
         self.bar = bar
+
         drawer.dismiss = { [weak self] in self?.select(.collapsed) }
         drawer.choose = { [weak self] app in self?.reveal(app) }
+        drawer.expandInline = { [weak self] in self?.expandInlineOnce() }
+        drawer.openSettings = { [weak self] in
+            self?.select(.collapsed)
+            settings()
+        }
+
         let key = HotKey()
         key.action = { [weak self] in self?.toggle() }
         self.key = key
@@ -98,6 +167,7 @@ final class Model: ObservableObject {
         if active.isEmpty && state == .expanded { state = .collapsed }
         render()
         updateTimer()
+        scheduleVisibilityCheck()
     }
 
     private func scheduleRefresh() {
@@ -109,12 +179,47 @@ final class Model: ObservableObject {
             self.scan()
             if self.state == .expanded && self.mode == .drawer && before != self.active.map(\.pid) {
                 self.select(.collapsed)
-            } else { self.apply() }
+            } else {
+                self.updateBarVisual()
+                self.apply()
+            }
         }
+    }
+
+    private static func knownMenuBarEntries() -> (ids: Set<String>, names: Set<String>) {
+        var ids = Set<String>()
+        var names = Set<String>()
+        func ingest(_ positions: [String: Any]?) {
+            guard let positions else { return }
+            for key in positions.keys where key.hasPrefix("status:") {
+                let rest = key.dropFirst("status:".count)
+                if let range = rest.range(of: "::") {
+                    let ident = String(rest[..<range.lowerBound])
+                    if !ident.isEmpty {
+                        ids.insert(ident)
+                        names.insert(ident.lowercased())
+                    }
+                }
+            }
+        }
+        // Read via cfprefsd first (works without Full Disk Access)
+        ingest(UserDefaults(suiteName: "com.apple.MenuBarAgent")?.dictionary(forKey: "TrailingItemPreferredPositions"))
+        // Also try direct plist paths when accessible
+        let paths = [
+            NSHomeDirectory() + "/Library/Group Containers/com.apple.MenuBar/Library/Preferences/com.apple.MenuBar.plist",
+            NSHomeDirectory() + "/Library/Preferences/com.apple.MenuBarAgent.plist"
+        ]
+        for path in paths {
+            if let dict = NSDictionary(contentsOfFile: path) as? [String: Any] {
+                ingest(dict["TrailingItemPreferredPositions"] as? [String: Any])
+            }
+        }
+        return (ids, names)
     }
 
     func scan() {
         trusted = FBTrusted()
+        let known = Self.knownMenuBarEntries()
         let all = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
         running = Set(all.compactMap(\.bundleIdentifier))
         var seen = Set<String>()
@@ -123,11 +228,51 @@ final class Model: ObservableObject {
             guard let id = app.bundleIdentifier, Visibility.selectable(id),
                   let url = app.bundleURL, url.pathExtension.lowercased() == "app",
                   seen.insert(id).inserted else { continue }
-            items.append(BarApp(id: id, name: app.localizedName ?? id,
+            let axCount = trusted ? Int(FBExtraItemCount(app.processIdentifier)) : 0
+            let isNoise = Visibility.isHelperNoise(bundleID: id, bundlePath: url.path)
+            if isNoise && axCount == 0 && !chosen.contains(id) { continue }
+            let name = app.localizedName ?? id
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            let execName = (Bundle(url: url)?.executableURL?.lastPathComponent ?? "").lowercased()
+            let inHistory = known.ids.contains(id) ||
+                known.names.contains(name.lowercased()) ||
+                known.names.contains(stem) ||
+                (!execName.isEmpty && known.names.contains(execName))
+            // Top-level .accessory (LSUIElement) apps are menu-bar tray apps (catches Qt apps like PixPin even without AX/FDA).
+            let isAccessoryTray = app.activationPolicy == .accessory && !isNoise
+            let isRestrictedNow = state != .arranging && !(state == .expanded && (mode == .inline || forceInline))
+            let recentlyReleased = ProcessInfo.processInfo.systemUptime - lastReleasedAt < 1.5
+            let keepConfirmed = isRestrictedNow || recentlyReleased
+            let wasConfirmed = keepConfirmed && confirmedMenuBarIDs.contains(id)
+            if axCount > 0 {
+                confirmedMenuBarIDs.insert(id)
+            } else if !keepConfirmed && trusted && !isAccessoryTray {
+                // Only drop a previously confirmed regular app when menu bar is unrestricted, settled, and AX confirms no icon.
+                confirmedMenuBarIDs.remove(id)
+            }
+            let source: BarSource
+            if axCount > 0 || wasConfirmed {
+                source = .liveAX
+            } else if isAccessoryTray || (!trusted && inHistory) {
+                // When AX is trusted: trust live AX + accessory tray apps (zero regular-app false positives).
+                // When AX is NOT trusted yet: include MenuBarAgent history so regular apps like WeChat/FlClash/Antigravity still appear.
+                source = .systemHistory
+            } else {
+                source = .other
+            }
+            let outsideApps = !url.path.hasPrefix("/Applications/") && !url.path.hasPrefix("/System/")
+            items.append(BarApp(id: id, name: name,
                                 icon: app.icon ?? NSWorkspace.shared.icon(forFile: url.path),
-                                pid: app.processIdentifier))
+                                pid: app.processIdentifier,
+                                source: source,
+                                outsideApplications: outsideApps))
         }
-        apps = items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        prefs.set(Array(confirmedMenuBarIDs).sorted(), forKey: "confirmedMenuBarIDs")
+        apps = items.sorted {
+            if $0.source != $1.source { return $0.source < $1.source }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        checkArrowVisibility()
     }
 
     func choose(_ id: String) {
@@ -135,13 +280,76 @@ final class Model: ObservableObject {
         if chosen.contains(id) { chosen.removeAll { $0 == id } }
         else { chosen.append(id) }
         prefs.set(chosen, forKey: "chosen")
+        updateBarVisual()
         if state != .arranging { select(.collapsed) }
+    }
+
+    func chooseAllMenuBar() {
+        for app in menuBarApps where !chosen.contains(app.id) {
+            chosen.append(app.id)
+        }
+        prefs.set(chosen, forKey: "chosen")
+        updateBarVisual()
+        if state != .arranging { select(.collapsed) }
+    }
+
+    func clearChosen() {
+        chosen.removeAll()
+        prefs.set(chosen, forKey: "chosen")
+        updateBarVisual()
+        if state != .arranging { select(.collapsed) }
+    }
+
+    func moveChosen(_ id: String, offset: Int) {
+        guard let index = chosen.firstIndex(of: id) else { return }
+        let target = index + offset
+        guard target >= 0 && target < chosen.count else { return }
+        chosen.swapAt(index, target)
+        prefs.set(chosen, forKey: "chosen")
+    }
+
+    func requestAccessibility() {
+        FBRequestAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        trusted = FBTrusted()
+    }
+
+    func locateArrow() {
+        locateTask?.cancel()
+        locateNotice = nil
+        guard let bar else { return }
+        let shown = bar.locateAndPulse()
+        arrowClipped = bar.isPossiblyClipped()
+        if shown {
+            locateNotice = "已在菜单栏箭头下方高亮提示 · 按住 ⌘ 可拖动箭头到靠右位置"
+        } else {
+            locateNotice = "当前未检测到屏幕上的箭头（可能被刘海或「«」溢出区遮挡）。请先点「完成整理」收起几个图标，再按住 ⌘ 将箭头拖到菜单栏靠右位置。"
+        }
+        locateTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            self?.locateNotice = nil
+        }
+    }
+
+    private func scheduleVisibilityCheck() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            self?.checkArrowVisibility()
+        }
+    }
+
+    func checkArrowVisibility() {
+        guard let bar else { return }
+        arrowClipped = bar.isPossiblyClipped()
     }
 
     func stop() {
         observation?.invalidate()
         refresh?.cancel()
         press?.cancel()
+        locateTask?.cancel()
         timer?.invalidate()
         timer = nil
         drawer.hide()
@@ -151,11 +359,13 @@ final class Model: ObservableObject {
         key?.stop()
         key = nil
     }
+
     func refreshLogin() {
         trusted = FBTrusted()
         let status = SMAppService.mainApp.status
         login = status == .enabled || status == .requiresApproval
         loginApproval = status == .requiresApproval
+        checkArrowVisibility()
     }
 
     func setLogin(_ enable: Bool) {
@@ -167,7 +377,7 @@ final class Model: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            loginError = "登录项未更改。请将 FoldBar 放入「应用程序」后重试。\n" + error.localizedDescription
+            loginError = "登录项未更改。请将 PP FoldBar 放入「应用程序」后重试。\n" + error.localizedDescription
         }
         refreshLogin()
     }
@@ -182,16 +392,29 @@ final class Model: ObservableObject {
         if state == .collapsed && (active.isEmpty || stoppedForError) { arrange(); return }
         select(state.toggled, click: click)
     }
+
     func arrange() {
         if state == .arranging { if stoppedForError { settings?() } else { select(.collapsed) }; return }
-        scan()
+        // Release visibility restriction FIRST so hidden menu bar icons return before scanning.
         select(.arranging)
+        scan()
         settings?()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self, self.state == .arranging else { return }
+            self.scan()
+        }
+    }
+
+    func expandInlineOnce() {
+        forceInline = true
+        select(.expanded)
     }
 
     private func select(_ next: Presentation, click: Bool = false) {
         press?.cancel()
         if next != .revealed { revealing = nil }
+        if next != .expanded { forceInline = false }
         if state == .arranging && next != .arranging {
             prefs.set(true, forKey: "completedSetupV2")
             stoppedForError = false
@@ -200,26 +423,38 @@ final class Model: ObservableObject {
         state = next
         render(click: click)
         updateTimer(requireExit: next == .collapsed)
+        scheduleVisibilityCheck()
+    }
+
+    private func updateBarVisual() {
+        let effectiveMode: LayoutMode = forceInline ? .inline : mode
+        bar?.update(state, mode: effectiveMode, style: arrowStyle, hiddenCount: active.count)
     }
 
     private func render(click: Bool = false) {
         guard let bar, !suspended else { return }
         drawer.hide()
-        if state == .expanded && mode == .drawer {
+        let effectiveMode: LayoutMode = forceInline ? .inline : mode
+        if state == .expanded && effectiveMode == .drawer {
             if let (screen, x) = bar.anchor(click: click), !active.isEmpty {
-                drawer.show(active, screen: screen, x: x)
+                drawer.show(active, screen: screen, x: x, showLabels: showDrawerLabels, theme: theme)
             } else { state = .collapsed }
         }
-        bar.update(state, mode: mode)
+        updateBarVisual()
         apply()
     }
 
     private func apply() {
         guard !suspended, !stoppedForError, bar != nil else { return }
-        let ids = Visibility.allow(running: running, hidden: chosen, state: state, mode: mode, revealing: revealing)
+        let ids = Visibility.allow(running: running, hidden: chosen, state: state,
+                                   mode: mode, revealing: revealing, forceInline: forceInline)
         guard ids != lastAllowed else { return }
         lastAllowed = ids
-        guard let ids else { FBRelease(); return }
+        guard let ids else {
+            lastReleasedAt = ProcessInfo.processInfo.systemUptime
+            FBRelease()
+            return
+        }
         FBApply(ids) { [weak self] success in
             MainActor.assumeIsolated {
                 if !success { self?.failed() }
@@ -233,8 +468,9 @@ final class Model: ObservableObject {
         stoppedForError = true
         press?.cancel()
         state = .arranging
+        forceInline = false
         drawer.hide()
-        bar?.update(state, mode: mode)
+        updateBarVisual()
         updateTimer()
         problem = "系统未能启用按应用收纳，已停止隐藏。点「完成整理」重试。"
         settings?()
@@ -259,6 +495,7 @@ final class Model: ObservableObject {
         press?.cancel()
         drawer.hide()
         if state != .arranging { state = .collapsed }
+        forceInline = false
         lastAllowed = nil
         FBRelease()
         updateTimer()
@@ -275,13 +512,14 @@ final class Model: ObservableObject {
         if state == .expanded && mode == .drawer || state == .revealed { select(.collapsed) }
         else { render(); updateTimer() }
     }
+
     private func updateTimer(requireExit: Bool = false) {
         timer?.invalidate()
         timer = nil
         clock.reset(requireExit: requireExit)
         guard bar != nil, !suspended, (state == .collapsed && hover) ||
                 (state == .expanded && delay != 0) || state == .revealed else { return }
-        let interval: Double = state == .collapsed ? 0.125 : 0.25
+        let interval: Double = state == .collapsed ? 0.125 : 0.15
         let tick = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }

@@ -76,8 +76,13 @@ static void resolve(NSUInteger stamp, BOOL success, void (^result)(BOOL)) {
     }
 }
 
+static NSString *ownerBundleID(void) {
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+    return bid.length > 0 ? bid : @"local.pp.FoldBar";
+}
+
 void FBApply(NSArray<NSString *> *identifiers, void (^result)(BOOL)) {
-    if (!FBAvailable() || ![identifiers containsObject:@"local.ryan.FoldBar"]) {
+    if (!FBAvailable() || ![identifiers containsObject:ownerBundleID()]) {
         FBRelease(); result(NO); return;
     }
     const NSUInteger stamp = ++revision;
@@ -130,4 +135,61 @@ BOOL FBPressSingleExtra(int pid) {
     if (bar) CFRelease(bar);
     CFRelease(app);
     return pressed;
+}
+
+NSInteger FBExtraItemCount(int pid) {
+    if (!FBTrusted() || pid <= 0) return 0;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return 0;
+    AXUIElementSetMessagingTimeout(app, 0.15f);
+    CFTypeRef bar = NULL, children = NULL;
+    NSInteger count = 0;
+    if (AXUIElementCopyAttributeValue(app, kAXExtrasMenuBarAttribute, &bar) == kAXErrorSuccess &&
+        bar && CFGetTypeID(bar) == AXUIElementGetTypeID()) {
+        AXUIElementSetMessagingTimeout((AXUIElementRef)bar, 0.15f);
+        if (AXUIElementCopyAttributeValue((AXUIElementRef)bar, kAXChildrenAttribute, &children) == kAXErrorSuccess &&
+            children && CFGetTypeID(children) == CFArrayGetTypeID()) {
+            count = CFArrayGetCount((CFArrayRef)children);
+        }
+    }
+    if (children) CFRelease(children);
+    if (bar) CFRelease(bar);
+    CFRelease(app);
+    return count;
+}
+
+BOOL FBExtraItemFrame(int pid, CGRect *outRect) {
+    if (!outRect || !FBTrusted() || pid <= 0) return NO;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return NO;
+    AXUIElementSetMessagingTimeout(app, 0.2f);
+    CFTypeRef bar = NULL, children = NULL;
+    BOOL found = NO;
+    if (AXUIElementCopyAttributeValue(app, kAXExtrasMenuBarAttribute, &bar) == kAXErrorSuccess &&
+        bar && CFGetTypeID(bar) == AXUIElementGetTypeID()) {
+        AXUIElementSetMessagingTimeout((AXUIElementRef)bar, 0.2f);
+        if (AXUIElementCopyAttributeValue((AXUIElementRef)bar, kAXChildrenAttribute, &children) == kAXErrorSuccess &&
+            children && CFGetTypeID(children) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)children) >= 1) {
+            AXUIElementRef extra = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)children, 0);
+            if (extra && CFGetTypeID(extra) == AXUIElementGetTypeID()) {
+                CFTypeRef posVal = NULL, sizeVal = NULL;
+                CGPoint pos = CGPointZero;
+                CGSize sz = CGSizeZero;
+                if (AXUIElementCopyAttributeValue(extra, kAXPositionAttribute, &posVal) == kAXErrorSuccess && posVal &&
+                    AXUIElementCopyAttributeValue(extra, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess && sizeVal &&
+                    AXValueGetValue((AXValueRef)posVal, kAXValueTypeCGPoint, &pos) &&
+                    AXValueGetValue((AXValueRef)sizeVal, kAXValueTypeCGSize, &sz) &&
+                    sz.width > 0 && sz.height > 0) {
+                    *outRect = CGRectMake(pos.x, pos.y, sz.width, sz.height);
+                    found = YES;
+                }
+                if (posVal) CFRelease(posVal);
+                if (sizeVal) CFRelease(sizeVal);
+            }
+        }
+    }
+    if (children) CFRelease(children);
+    if (bar) CFRelease(bar);
+    CFRelease(app);
+    return found;
 }

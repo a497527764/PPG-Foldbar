@@ -18,8 +18,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                      NSWorkspace.sessionDidBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(resume), name: name, object: nil)
         }
+        model.onThemeChanged = { [weak self] theme in
+            self?.applyTheme(theme)
+        }
         model.start { [weak self] in self?.show() }
         if model.state == .arranging || model.keyError { show() }
+    }
+
+    private func applyTheme(_ theme: ThemeMode) {
+        let appearance = NSAppearance(named: theme == .dark ? .darkAqua : .aqua)
+        panel?.appearance = appearance
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -81,7 +89,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                   styleMask:[.titled, .closable, .fullSizeContentView],
                                   backing:.buffered, defer:false)
             window.contentViewController = host
-            window.title = "折栏  ·  FoldBar"
+            window.title = "PP FoldBar  ·  折栏"
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
@@ -95,6 +103,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel = window
         }
+        applyTheme(model.theme)
         NSApp.activate(ignoringOtherApps: true)
         panel?.makeKeyAndOrderFront(nil)
     }
